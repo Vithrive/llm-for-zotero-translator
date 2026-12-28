@@ -128,6 +128,8 @@ function makeReaderDocument(withToolbar) {
   doc.head = head;
   doc.body = body;
   doc.createElement = (tag) => new El(tag, doc);
+  doc.createElementNS = (_, tag) => doc.createElement(tag);
+  doc.createXULElement = doc.createElement;
   doc.getElementById = (id) => {
     let found = null;
     const visit = (n) => {
@@ -294,6 +296,7 @@ function loadPlugin(sandbox) {
     plugin.hooks.onShutdown();
     check('卸载后按钮与样式被清理',
       !readerDoc.getElementById('llm-for-zotero-translator-reader-button') &&
+      !readerDoc.getElementById('llm-for-zotero-translator-folder-button') &&
       !readerDoc.getElementById('llm-for-zotero-translator-reader-style'));
     check('卸载后监听被注销', dispatchers.listeners.length === 0);
   }
@@ -333,6 +336,209 @@ function loadPlugin(sandbox) {
     const plugin = loadPlugin(sandbox);
     check('暴露的生命周期钩子完整',
       ['onStartup', 'onMainWindowLoad', 'onMainWindowUnload', 'onShutdown'].every((k) => typeof plugin.hooks[k] === 'function'));
+  }
+
+  // 用例 5：从阅读器和文献右键打开链接附件的 MinerU 文件，不访问 PDF 路径。
+  {
+    const doc = makeReaderDocument(true);
+    const reader = { type: 'pdf', itemID: 42, _iframeWindow: { document: doc } };
+    const { sandbox, dispatchers } = makeContext(doc, reader);
+    const z = sandbox.Zotero;
+    const root = 'X:\\外部盘\\MinerU 结果';
+    const dir = root + '\\42';
+    const source = dir + '\\full.md';
+    const translation = dir + '\\A_ Study.zh.md';
+    const old = dir + '\\old.zh.md';
+    const files = new Map([[source, '# A: Study'], [translation, '译文']]);
+    const dirs = new Set([dir]);
+    const launched = [], notices = [], forbidden = [];
+    const pdf = new Proxy({
+      id: 42, isAttachment: () => true, isPDFAttachment: () => true,
+    }, {
+      get(obj, key) {
+        if (!(key in obj) && key !== 'then') forbidden.push(key);
+        return obj[key];
+      },
+      set(obj, key) { forbidden.push(key); return false; },
+    });
+    const second = { id: 43, isAttachment: () => true, attachmentContentType: 'application/pdf' };
+    const other = { id: 44, isAttachment: () => true, attachmentFilename: 'notes.txt' };
+    const parent = { isRegularItem: () => true, getAttachments: () => [42, 43, 44] };
+    const items = new Map([[42, pdf], [43, second], [44, other]]);
+    z.Items.get = ids => Array.isArray(ids) ? ids.map(id => items.get(id)) : items.get(ids);
+    z.Items.getAsync = async ids => z.Items.get(ids);
+    z.Prefs.get = name => name.endsWith('.mineruRoot') ? root + '\\' : undefined;
+    z.File.pathToFile = p => ({
+      exists: () => files.has(p) || dirs.has(p),
+      isDirectory: () => dirs.has(p), isFile: () => files.has(p),
+      fileSize: files.get(p)?.length,
+    });
+    z.File.iterateDirectory = async (folder, fn) => {
+      for (const p of files.keys()) {
+        if (path.win32.dirname(p) === folder) fn({ path: p, name: path.win32.basename(p), isDir: false });
+      }
+    };
+    z.File.getContentsAsync = async p => files.get(p);
+    z.File.putContentsAsync = async p => forbidden.push(p);
+    z.launchFile = p => launched.push(p);
+    z.ProgressWindow = function () { throw new Error('use alert'); };
+    z.alert = (_, title, message) => notices.push(message);
+    const main = makeReaderDocument(false);
+    const menu = main.createXULElement('menupopup');
+    const tools = main.createXULElement('menupopup');
+    main.body.appendChild(menu);
+    main.body.appendChild(tools);
+    main.querySelector = selector => selector === '#zotero-itemmenu' ? menu : tools;
+    let selected = [pdf];
+    const win = { document: main, setTimeout() {}, ZoteroPane: { getSelectedItems: () => selected } };
+    z.getMainWindows = () => [win];
+    const plugin = loadPlugin(sandbox);
+    await plugin.hooks.onStartup();
+    check('旧版 Zotero 在现有窗口启用插件时直接挂载右键菜单', menu.children.length === 4);
+    await plugin.hooks.onMainWindowLoad(win);
+    dispatchers.remountToolbar();
+    const folder = doc.getElementById('llm-for-zotero-translator-folder-button');
+    check('重挂后翻译按钮旁有可访问的文件夹按钮',
+      folder?.getAttribute('aria-label') === '打开 MinerU 文件夹' && folder.parentNode.children[1] === folder);
+    await folder.listeners.get('click')[0]({ preventDefault() {}, stopPropagation() {} });
+    check('未配置 API Key 时可按阅读器附件 ID 打开自定义目录', launched.pop() === dir);
+    const translate = doc.getElementById('llm-for-zotero-translator-reader-button');
+    for (const [label, button, results] of [['翻译', translate, notices], ['文件夹', folder, launched]]) {
+      // 使用缺少 API Key 的提示来计数翻译入口，不发出真实请求。
+      const emit = async (type, timeStamp, props = {}) => {
+        const event = {
+          pointerType: 'mouse', pointerId: 1, button: 0, detail: 0, timeStamp,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() { this.stopped = true; },
+          ...props,
+        };
+        for (const fn of button.listeners.get(type) || []) await fn(event);
+        return event;
+      };
+      const css = doc.getElementById('llm-for-zotero-translator-reader-style').textContent;
+      check(label + '：与阅读器原生按钮一样排除窗口拖动',
+        button.classList.contains('toolbar-button') &&
+        css.split('}').some(rule => rule.includes('#' + button.id) && rule.includes('-moz-window-dragging: no-drag')));
+      await emit('pointerdown', 100);
+      await emit('pointerup', 150);
+      check(label + '：按下和松开不会提前触发或重复执行', !results.length);
+      await emit('click', 151, { detail: 1 });
+      check(label + '：第一个原生 click 立即执行一次',
+        results.length === 1 && (button === folder ? results[0] === dir : results[0].includes('API Key')));
+      await emit('pointerdown', 220);
+      await emit('pointerup', 260);
+      await emit('click', 261, { detail: 2 });
+      check(label + '：忽略双击中的第二次 click', results.length === 1);
+      await emit('pointerdown', 900);
+      await emit('pointerup', 950);
+      await emit('click', 951, { detail: 1 });
+      check(label + '：下一次独立单击正常执行', results.length === 2);
+      await emit('pointerdown', 1800, { button: 2 });
+      await emit('pointerup', 1850, { button: 2 });
+      await emit('pointerdown', 2000);
+      await emit('pointerleave', 2010);
+      await emit('pointerup', 2050);
+      await emit('pointerdown', 2200);
+      await emit('pointercancel', 2210);
+      await emit('pointerup', 2250);
+      check(label + '：右键、拖离和取消操作不触发', results.length === 2);
+      await emit('click', 2500, { pointerType: '', detail: 0 });
+      await emit('pointerdown', 3000, { pointerType: 'touch' });
+      await emit('pointerup', 3050, { pointerType: 'touch' });
+      await emit('click', 3051, { pointerType: 'touch', detail: 1 });
+      check(label + '：键盘和触摸操作各执行一次', results.length === 4);
+      button.disabled = true;
+      await emit('pointerdown', 3700);
+      await emit('pointerup', 3750);
+      await emit('click', 3751, { detail: 1 });
+      check(label + '：禁用时不执行', results.length === 4);
+      button.disabled = false;
+      results.length = 0;
+    }
+    const popup = () => menu.listeners.get('popupshowing')[0]();
+    const command = target => main.getElementById('llm-for-zotero-translator-item-menu-' + target)
+      .listeners.get('command')[0]();
+    popup();
+    check('单选 PDF 显示三项打开命令，重复加载不增加菜单',
+      menu.children.length === 4 && menu.children.every(e => !e.hidden));
+    await command('source');
+    check('打开 full.md', launched.pop() === source);
+    await command('translation');
+    check('打开中文译文', launched.pop() === translation);
+    selected = [parent];
+    popup();
+    await command('folder');
+    check('父条目定位到唯一已有目录的 PDF', launched.pop() === dir);
+    dirs.add(root + '\\43');
+    await command('source');
+    check('多份 PDF 有缓存时提示选择具体附件', !launched.length && notices.pop().includes('多个'));
+    selected = [pdf, second];
+    popup();
+    check('多选时只保留原批量翻译功能', !menu.children[0].hidden && menu.children.slice(1).every(e => e.hidden));
+    selected = [other];
+    popup();
+    check('非 PDF 隐藏菜单', menu.children.every(e => e.hidden));
+    selected = [pdf];
+    popup();
+    files.set(old, '旧译文');
+    await command('translation');
+    check('多份译文按原文标题及文件名清理规则匹配', launched.pop() === translation);
+    files.delete(source);
+    await command('translation');
+    check('多份译文无法区分时只打开目录', launched.pop() === dir && notices.pop().includes('选择'));
+    await command('source');
+    check('原文缺失提示具体路径', !launched.length && notices.pop().includes(source));
+    files.delete(translation);
+    await command('translation');
+    check('只剩一份旧译文仍可打开', launched.pop() === old);
+    files.set(old, '');
+    await command('translation');
+    check('避免打开翻译中的空文件', !launched.length && notices.pop().includes('为空'));
+    files.clear();
+    await command('translation');
+    check('缺少译文时给出提示', !launched.length && notices.pop().includes('尚未找到译文'));
+    dirs.clear();
+    await command('folder');
+    check('缺少缓存时提示预期目录', !launched.length && notices.pop().includes(dir));
+    check('未读写 PDF 路径、保存附件或写入文件', !forbidden.length, String(forbidden));
+    plugin.hooks.onShutdown();
+    check('卸载后清理所有插件菜单及事件',
+      !menu.children.length && !tools.children.length && !menu.listeners.get('popupshowing').length);
+
+    // Zotero 10 在主窗口已经打开时升级插件，只触发 startup。
+    let registered = null;
+    z.MenuManager = {
+      registerMenu(options) { registered = options; return 'registered-menu-key'; },
+      unregisterMenu(key) { if (key === 'registered-menu-key') registered = null; },
+    };
+    await plugin.hooks.onStartup();
+    check('无需等待窗口加载，启动时即向 MenuManager 注册文献右键菜单',
+      registered?.target === 'main/library/item' && registered.pluginID === 'llm-for-zotero-translator@cszr' &&
+      registered.menus.length === 4 && !menu.children.length);
+    const renderNative = items => registered.menus.map(action => {
+      const menuElem = main.createXULElement('menuitem');
+      const context = { items, menuElem, setVisible(visible) { menuElem.hidden = !visible; } };
+      action.onShowing({}, context);
+      return { label: menuElem.getAttribute('label'), hidden: menuElem.hidden, run: () => action.onCommand({}, context) };
+    }).filter(entry => !entry.hidden);
+    selected = [other];
+    dirs.add(dir);
+    files.set(source, '# A: Study');
+    files.set(translation, '译文');
+    for (const [name, item] of [['链接 PDF', pdf], ['父文献', parent]]) {
+      const commands = renderNative([item]).slice(1);
+      check(name + ' 显示三个打开命令', commands.map(c => c.label).join('|') ===
+        '打开 MinerU 文件夹|打开 MinerU 原文|打开 MinerU 译文');
+      for (const cmd of commands) await cmd.run();
+      check(name + ' 用右键上下文定位三项目标，不依赖活动窗口选区',
+        launched.splice(0).join('|') === [dir, source, translation].join('|') && !forbidden.length);
+    }
+    check('原生菜单按当前右键选择更新可见性',
+      renderNative([pdf, second]).length === 1 && !renderNative([other]).length);
+    await plugin.hooks.onMainWindowLoad(win);
+    check('收到新窗口事件时不会重复添加传统菜单', !menu.children.length && tools.children.length === 1);
+    plugin.hooks.onShutdown();
+    check('关闭插件时用注册返回的键移除原生菜单', !registered);
   }
 
   console.log(failures === 0 ? '\nALL PASS' : '\n' + failures + ' FAILURE(S)');

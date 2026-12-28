@@ -35,12 +35,33 @@ Zotero 会在「工具 → 插件」里自动检查并提示更新。
 2. 在 Zotero 里打开该 PDF → 阅读器工具栏右侧出现「翻译 MinerU」按钮
    （按钮插在 Zotero 官方为插件预留的 `.custom-sections` 容器里，即工具栏右侧按钮组的
    最左侧，紧邻「外观/查找/上下文面板」按钮，位置由工具栏自身布局决定，不随窗口缩放偏移）
-3. 点击按钮，按钮上会显示翻译进度（段数 / 章节）
+3. 单击「翻译 MinerU」，按钮上会显示翻译进度（段数 / 章节）
 4. 完成后在该目录生成 `<标题>.zh.md`，已有译文时默认跳过（不覆盖）
 
 也可以在文献列表右键菜单选「翻译 MinerU Markdown 为中文」，或 工具菜单 → 翻译选中条目的 MinerU Markdown。
 
+### 快速打开 MinerU 文件
+
+在 PDF 阅读器中，单击「翻译 MinerU」右侧的文件夹图标，即可打开当前 PDF 对应的 MinerU 目录。
+在文献列表中，右键单个 PDF 附件或其父条目，可以使用以下命令。
+
+| 右键命令 | 打开内容 |
+|---|---|
+| 打开 MinerU 文件夹 | 在系统文件管理器中打开 `<MinerU 根目录>\<PDF 附件 ID>` |
+| 打开 MinerU 原文 | 用系统默认应用打开 `full.md` |
+| 打开 MinerU 译文 | 用系统默认应用打开 `*.zh.md`。如果有多份，优先匹配原文标题，无法确定时打开文件夹供选择 |
+
+在 Zotero 10 中，如果右键菜单空间不足，请查看底部的「更多选项…」。
+多选文献时只保留批量翻译命令。
+
+打开已有文件无需 API Key，也不会触发翻译、移动 PDF 或修改 Zotero 附件链接。
+如果同一文献下有多个 PDF 都有 MinerU 目录，请展开文献并右键选择对应的 PDF 附件。
+如果提示找不到目录，请检查外部磁盘是否已挂载，并在「编辑 → 设置 → LLM for Zotero Translator」中确认
+「MinerU 根目录」指向包含各个数字目录的解析结果文件夹。
+
 ### 工具栏按钮实现说明
+
+两个按钮都使用阅读器的 `toolbar-button` 样式，避免工具栏的窗口拖动区域拦截单击。
 
 Zotero 阅读器 UI 在 iframe 内，插件不能直接改它的 DOM。正确做法是用
 `Zotero.Reader.registerEventListener("renderToolbar", handler, pluginID)`：阅读器每次
@@ -169,7 +190,7 @@ pwsh -File tools/build-xpi.ps1
 ## 自检
 
 ```powershell
-node tools/test-reader-button.js   # 工具栏按钮挂载/清理
+node tools/test-reader-button.js   # 工具栏与右键菜单、打开原文和译文、链接附件只读检查
 node tools/test-preferences.js     # 设置面板、服务商切换、请求 URL/头/体
 ```
 
