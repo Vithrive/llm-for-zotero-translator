@@ -13,8 +13,14 @@ var LlmForZoteroTranslator = (() => {
   // 保证改名后旧版本已配置的 API Key / 路径等设置不会丢失。
   const LEGACY_PREF_BRANCH = "extensions.mineru-markdown-translator.";
   const READER_BUTTON_ID = "llm-for-zotero-translator-reader-button";
+  const FOLDER_BUTTON_ID = "llm-for-zotero-translator-folder-button";
   const READER_STYLE_ID = "llm-for-zotero-translator-reader-style";
   const ITEM_MENU_ID = "llm-for-zotero-translator-item-menu";
+  const OPEN_LABELS = {
+    folder: "打开 MinerU 文件夹",
+    source: "打开 MinerU 原文",
+    translation: "打开 MinerU 译文",
+  };
   const TOOLS_MENU_ID = "llm-for-zotero-translator-tools-menu";
   const BUTTON_LABEL = "翻译 MinerU";
   const PLUGIN_ID = "llm-for-zotero-translator@cszr";
@@ -182,6 +188,7 @@ var LlmForZoteroTranslator = (() => {
 
   const state = {
     windows: new Map(),
+    libraryMenuID: null,
     intervalID: null,
     busyKeys: new Set(),
     // 已确认「不支持关闭 thinking」的 服务商:模型，避免每次请求都先撞一次 400
@@ -820,8 +827,8 @@ var LlmForZoteroTranslator = (() => {
       }
     } catch (_error) {}
     const contentType = String(item.attachmentContentType || "").toLowerCase();
-    const filename = String(item.attachmentFilename || "").toLowerCase();
-    return contentType === "application/pdf" || filename.endsWith(".pdf");
+    return contentType === "application/pdf" ||
+      String(item.attachmentFilename || "").toLowerCase().endsWith(".pdf");
   }
 
   async function getPDFAttachmentsFromItem(item) {
@@ -852,9 +859,10 @@ var LlmForZoteroTranslator = (() => {
     if (reader._item) {
       return reader._item;
     }
-    if (reader._itemID) {
+    const itemID = reader.itemID || reader._itemID;
+    if (itemID) {
       try {
-        return await Zotero.Items.getAsync(reader._itemID);
+        return await Zotero.Items.getAsync(itemID);
       } catch (error) {
         log("读取阅读器条目失败", error);
       }
@@ -862,9 +870,17 @@ var LlmForZoteroTranslator = (() => {
     return null;
   }
 
+  function mineruPaths(root, attachment) {
+    const workdir = joinPath(root, String(attachment.id));
+    return { workdir, mdPath: joinPath(workdir, "full.md") };
+  }
+
+  function translationPath(workdir, title) {
+    return joinPath(workdir, sanitizeFilename(title) + ".zh.md");
+  }
+
   async function translateAttachment(attachment, config, onProgress) {
-    const workdir = joinPath(config.mineruRoot, String(attachment.id));
-    const mdPath = joinPath(workdir, "full.md");
+    const { workdir, mdPath } = mineruPaths(config.mineruRoot, attachment);
     log("检查 MinerU 文件: " + mdPath + " (附件ID=" + attachment.id + ")");
     if (!fileExists(mdPath)) {
       throw new Error(
@@ -877,7 +893,7 @@ var LlmForZoteroTranslator = (() => {
       return { status: "skipped", reason: "内容不是英文", dir: workdir };
     }
     const title = extractTitle(content);
-    const outputPath = joinPath(workdir, sanitizeFilename(title) + ".zh.md");
+    const outputPath = translationPath(workdir, title);
     if (!config.overwrite && fileExists(outputPath)) {
       return { status: "exists", reason: "译文已存在", output: outputPath, dir: workdir };
     }
@@ -906,17 +922,80 @@ var LlmForZoteroTranslator = (() => {
     };
   }
 
-  // 用 nsIFile 同步检测文件是否存在（与参考插件 llm-for-zotero-sync 一致，最可靠）
+  // Zotero.File.pathToFile 将路径转为 nsIFile，不创建文件。
   function fileExists(path) {
     try {
-      const file = Components.classes["@mozilla.org/file/local;1"].createInstance(
-        Components.interfaces.nsIFile,
-      );
-      file.initWithPath(String(path));
+      const file = Zotero.File.pathToFile(path);
       return file.exists() && file.isFile();
     } catch (error) {
       log("fileExists 检测失败: " + path, error);
       return false;
+    }
+  }
+
+  async function findTranslation(workdir, mdPath) {
+    const candidates = [];
+    await Zotero.File.iterateDirectory(workdir, (entry) => {
+      if (!entry.isDir && /\.zh\.md$/i.test(entry.name)) {
+        candidates.push(entry.path);
+      }
+    });
+    // 兼容改过文件名或只保留了译文的旧目录。
+    if (!candidates.length) {
+      throw new Error("尚未找到译文，请先翻译该 PDF。\n" + workdir);
+    }
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+    if (fileExists(mdPath)) {
+      const expected = translationPath(workdir, extractTitle(await readTextFile(mdPath)));
+      if (fileExists(expected)) {
+        return expected;
+      }
+    }
+    return null;
+  }
+
+  async function openMineru(itemOrPromise, target) {
+    try {
+      const attachments = await getPDFAttachmentsFromItem(await itemOrPromise);
+      if (!attachments.length) {
+        throw new Error("请选中一个 PDF 附件或其父条目。");
+      }
+      const root = getPref("mineruRoot", DEFAULTS.mineruRoot);
+      const paths = attachments.map(attachment => mineruPaths(root, attachment));
+      const available = paths.filter(({ workdir }) => {
+        const dir = Zotero.File.pathToFile(workdir);
+        return dir.exists() && dir.isDirectory();
+      });
+      if (!available.length) {
+        throw new Error("未找到 MinerU 文件夹，请检查根目录设置或先解析 PDF。\n" +
+          paths.map(p => p.workdir).join("\n"));
+      }
+      if (available.length > 1) {
+        throw new Error("该文献有多个已解析的 PDF，请展开文献，右键选择具体的 PDF 附件。");
+      }
+
+      const { workdir, mdPath } = available[0];
+      let path = workdir;
+      if (target === "source") {
+        if (!fileExists(mdPath)) {
+          throw new Error("未找到 MinerU 原文，请检查解析结果。\n" + mdPath);
+        }
+        path = mdPath;
+      } else if (target === "translation") {
+        path = await findTranslation(workdir, mdPath);
+        if (!path) {
+          notify("找到多份译文", "无法按原文标题确定译文，请在文件夹中选择。");
+          path = workdir;
+        } else if (!fileExists(path) || !Zotero.File.pathToFile(path).fileSize) {
+          throw new Error("译文为空或不可用，请检查翻译进度或重新翻译。\n" + path);
+        }
+      }
+      await Zotero.launchFile(path);
+    } catch (error) {
+      notify(OPEN_LABELS[target] + "失败", error.message || String(error));
+      log(OPEN_LABELS[target] + "失败", error);
     }
   }
 
@@ -1016,36 +1095,22 @@ var LlmForZoteroTranslator = (() => {
     }
     const style = doc.createElement("style");
     style.id = READER_STYLE_ID;
-    // 按钮本身不再做绝对/固定定位。Zotero 工具栏右侧分组 .end（justify-content:flex-end）
-    // 自带右对齐与末尾内边距，插进它里面的 .custom-sections 容器后，位置由工具栏布局决定，
-    // 因此不会随窗口宽度、侧边栏开合或按钮文案变化而偏移。
+    // Zotero 10 的 .toolbar 是窗口拖动区，插件按钮和图标都必须排除拖动。
+    // 沿用 .toolbar-button 的主题色、尺寸和悬停样式，仅为文字和进度留宽度。
     style.textContent = [
+      ".llm-for-zotero-translator-section { display: flex; align-items: center; gap: 3px; }",
+      "#" + READER_BUTTON_ID + ", #" + FOLDER_BUTTON_ID + " { -moz-window-dragging: no-drag; }",
+      "#" + FOLDER_BUTTON_ID + " svg { pointer-events: none; }",
       "#" + READER_BUTTON_ID + " {",
+      "  display: block;",
       "  width: auto;",
       "  min-width: 0;",
       "  max-width: 150px;",
-      "  height: 28px;",
-      "  margin: 0;",
-      "  padding: 0 10px;",
+      "  padding-inline: 6px;",
       "  overflow: hidden;",
       "  text-overflow: ellipsis;",
       "  white-space: nowrap;",
       "  font: inherit;",
-      "  cursor: pointer;",
-      "  border: 1px solid var(--color-border, rgba(0, 0, 0, 0.15));",
-      "  border-radius: 5px;",
-      "  background-color: var(--material-background, #fff);",
-      "  color: inherit;",
-      "}",
-      "#" + READER_BUTTON_ID + ":hover {",
-      "  background-color: var(--fill-quinary, rgba(0, 0, 0, 0.05));",
-      "}",
-      "#" + READER_BUTTON_ID + ":active {",
-      "  background-color: var(--fill-quarternary, rgba(0, 0, 0, 0.1));",
-      "}",
-      "#" + READER_BUTTON_ID + "[disabled] {",
-      "  opacity: 0.6;",
-      "  cursor: default;",
       "}",
     ].join("\n");
     doc.head.appendChild(style);
@@ -1074,15 +1139,24 @@ var LlmForZoteroTranslator = (() => {
     return doc.querySelector(".toolbar .end .custom-sections") || null;
   }
 
+  function bindReaderAction(button, action) {
+    button.classList.add("toolbar-button");
+    // 使用与阅读器内置按钮一致的 click，保留键盘激活，忽略双击的第二次。
+    button.addEventListener("click", event => {
+      if (button.disabled || event.button > 0 || event.detail > 1) {
+        return;
+      }
+      return action();
+    });
+  }
+
   function createReaderButton(doc, reader) {
     const button = doc.createElement("button");
     button.id = READER_BUTTON_ID;
     button.type = "button";
     button.textContent = BUTTON_LABEL;
     button.title = "翻译当前 PDF 对应的 MinerU Markdown 为简体中文";
-    button.addEventListener("click", async (event) => {
-      event.preventDefault();
-      event.stopPropagation();
+    bindReaderAction(button, async () => {
       try {
         await translateFromReader(reader, button);
       } catch (error) {
@@ -1090,6 +1164,38 @@ var LlmForZoteroTranslator = (() => {
       }
     });
     return button;
+  }
+
+  function createReaderSection(doc, reader) {
+    const section = doc.createElement("div");
+    section.className = "section llm-for-zotero-translator-section";
+    section.appendChild(createReaderButton(doc, reader));
+    if (reader?.type && reader.type !== "pdf") {
+      return section;
+    }
+
+    const folder = doc.createElement("button");
+    folder.id = FOLDER_BUTTON_ID;
+    folder.type = "button";
+    folder.title = OPEN_LABELS.folder;
+    folder.setAttribute("aria-label", OPEN_LABELS.folder);
+    const ns = "http://www.w3.org/2000/svg";
+    const icon = doc.createElementNS(ns, "svg");
+    icon.setAttribute("width", "18");
+    icon.setAttribute("height", "18");
+    icon.setAttribute("viewBox", "0 0 24 24");
+    icon.setAttribute("aria-hidden", "true");
+    const outline = doc.createElementNS(ns, "path");
+    outline.setAttribute("d", "M3 19V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v11a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1ZM3 10h18");
+    outline.setAttribute("fill", "none");
+    outline.setAttribute("stroke", "currentColor");
+    outline.setAttribute("stroke-width", "1.8");
+    outline.setAttribute("stroke-linejoin", "round");
+    icon.appendChild(outline);
+    folder.appendChild(icon);
+    bindReaderAction(folder, () => openMineru(getReaderItem(reader), "folder"));
+    section.appendChild(folder);
+    return section;
   }
 
   // 挂到指定文档（阅读器内部文档）的工具栏右侧；只在确认存在官方
@@ -1107,10 +1213,7 @@ var LlmForZoteroTranslator = (() => {
       return false;
     }
     // 与 renderToolbar 事件路径保持同一结构：.custom-sections > .section > button
-    const section = doc.createElement("div");
-    section.className = "section";
-    section.appendChild(createReaderButton(doc, reader));
-    container.insertBefore(section, container.firstChild);
+    container.insertBefore(createReaderSection(doc, reader), container.firstChild);
     return true;
   }
 
@@ -1145,10 +1248,7 @@ var LlmForZoteroTranslator = (() => {
       }
       ensureReaderStyle(doc);
       // 与 Zotero 自带的自定义按钮保持一致：外面再包一层 .section
-      const section = doc.createElement("div");
-      section.className = "section";
-      section.appendChild(createReaderButton(doc, reader));
-      append(section);
+      append(createReaderSection(doc, reader));
     } catch (error) {
       log("处理 renderToolbar 事件失败", error);
     }
@@ -1181,9 +1281,8 @@ var LlmForZoteroTranslator = (() => {
     }
   }
 
-  function selectedItemsContainPDF(window) {
+  function selectedItemsContainPDF(items) {
     try {
-      const items = window.ZoteroPane?.getSelectedItems() || [];
       return items.some((item) => {
         if (!item) {
           return false;
@@ -1193,7 +1292,15 @@ var LlmForZoteroTranslator = (() => {
         }
         if (typeof item.isRegularItem === "function" && item.isRegularItem()) {
           const attachmentIDs = typeof item.getAttachments === "function" ? item.getAttachments() : [];
-          return attachmentIDs.length > 0;
+          if (!attachmentIDs.length) {
+            return false;
+          }
+          try {
+            return Zotero.Items.get(attachmentIDs).some(isPDFAttachment);
+          } catch (_error) {
+            // 附件尚未载入时保留入口，点击后由 getAsync 确认类型。
+            return true;
+          }
         }
         return false;
       });
@@ -1202,10 +1309,10 @@ var LlmForZoteroTranslator = (() => {
     }
   }
 
-  async function translateSelectedItems(window) {
-    const items = window.ZoteroPane?.getSelectedItems() || [];
+  async function translateSelectedItems(items) {
     if (!items.length) {
-      throw new Error("请先选中一个 PDF 条目或其父条目。");
+      notify("MinerU 翻译", "请先选中一个 PDF 条目或其父条目。");
+      return;
     }
     for (const item of items) {
       try {
@@ -1216,28 +1323,68 @@ var LlmForZoteroTranslator = (() => {
     }
   }
 
+  const libraryActions = [
+    { id: ITEM_MENU_ID, label: "翻译 MinerU Markdown 为中文", multi: true, run: translateSelectedItems },
+    ...Object.entries(OPEN_LABELS).map(([target, label]) => ({
+      id: ITEM_MENU_ID + "-" + target,
+      label,
+      multi: false,
+      run: items => items.length === 1 && openMineru(items[0], target),
+    })),
+  ];
+
+  // Zotero 在构建文献菜单时提供本次右键选中的 items，包括已经打开的窗口。
+  function registerLibraryMenu() {
+    if (state.libraryMenuID || !Zotero.MenuManager?.registerMenu) {
+      return;
+    }
+    try {
+      state.libraryMenuID = Zotero.MenuManager.registerMenu({
+        menuID: ITEM_MENU_ID,
+        pluginID: PLUGIN_ID,
+        target: "main/library/item",
+        menus: libraryActions.map(action => ({
+          menuType: "menuitem",
+          onShowing(_event, { menuElem, items, setVisible }) {
+            menuElem.setAttribute("label", action.label);
+            setVisible((action.multi || items.length === 1) && selectedItemsContainPDF(items));
+          },
+          onCommand(_event, { items }) {
+            return action.run(items);
+          },
+        })),
+      });
+    } catch (error) {
+      log("注册文献菜单失败，改用窗口菜单", error);
+    }
+  }
+
   function registerWindowMenus(window) {
     const document = window.document;
-    const itemMenu = document.querySelector("#zotero-itemmenu");
+    // 旧版 Zotero 没有 MenuManager，保留窗口级挂载。
+    const itemMenu = !state.libraryMenuID && document.querySelector("#zotero-itemmenu");
     if (itemMenu && !document.getElementById(ITEM_MENU_ID)) {
-      const menuItem = document.createXULElement("menuitem");
-      menuItem.id = ITEM_MENU_ID;
-      menuItem.setAttribute("label", "翻译 MinerU Markdown 为中文");
-      menuItem.addEventListener("command", async () => {
-        try {
-          await translateSelectedItems(window);
-        } catch (error) {
-          notify("MinerU 翻译失败", error.message || String(error));
-        }
+      const entries = libraryActions.map(action => {
+        const entry = document.createXULElement("menuitem");
+        entry.id = action.id;
+        entry.setAttribute("label", action.label);
+        entry.addEventListener("command", () => action.run(window.ZoteroPane?.getSelectedItems() || []));
+        itemMenu.appendChild(entry);
+        return entry;
       });
-      itemMenu.appendChild(menuItem);
-
       const onPopupShowing = () => {
-        menuItem.hidden = !selectedItemsContainPDF(window);
+        const items = window.ZoteroPane?.getSelectedItems() || [];
+        const hasPDF = selectedItemsContainPDF(items);
+        entries.forEach((entry, i) => {
+          entry.hidden = !hasPDF || (!libraryActions[i].multi && items.length !== 1);
+        });
       };
       itemMenu.addEventListener("popupshowing", onPopupShowing);
       state.windows.get(window)?.cleanup.push(() => {
         itemMenu.removeEventListener("popupshowing", onPopupShowing);
+        for (const entry of entries) {
+          entry.remove();
+        }
       });
     }
 
@@ -1246,14 +1393,9 @@ var LlmForZoteroTranslator = (() => {
       const menuItem = document.createXULElement("menuitem");
       menuItem.id = TOOLS_MENU_ID;
       menuItem.setAttribute("label", "翻译选中条目的 MinerU Markdown");
-      menuItem.addEventListener("command", async () => {
-        try {
-          await translateSelectedItems(window);
-        } catch (error) {
-          notify("MinerU 翻译失败", error.message || String(error));
-        }
-      });
+      menuItem.addEventListener("command", () => translateSelectedItems(window.ZoteroPane?.getSelectedItems() || []));
       toolsPopup.appendChild(menuItem);
+      state.windows.get(window)?.cleanup.push(() => menuItem.remove());
     }
   }
 
@@ -1533,6 +1675,11 @@ var LlmForZoteroTranslator = (() => {
     registerPrefsPane();
     migrateLegacyApiBases();
     registerReaderToolbarButton();
+    registerLibraryMenu();
+    // 安装、升级或重新启用插件时，现有主窗口不会再收到 onMainWindowLoad。
+    for (const window of Zotero.getMainWindows?.() || []) {
+      await onMainWindowLoad(window);
+    }
     if (!state.intervalID) {
       state.intervalID = setInterval(() => {
         scanReaders();
@@ -1567,6 +1714,14 @@ var LlmForZoteroTranslator = (() => {
   }
 
   function onShutdown() {
+    if (state.libraryMenuID) {
+      try {
+        Zotero.MenuManager.unregisterMenu(state.libraryMenuID);
+      } catch (error) {
+        log("注销文献菜单失败", error);
+      }
+      state.libraryMenuID = null;
+    }
     if (state.intervalID) {
       clearInterval(state.intervalID);
       state.intervalID = null;
@@ -1582,7 +1737,7 @@ var LlmForZoteroTranslator = (() => {
     state.windows.clear();
     for (const reader of getReaderInstances()) {
       const doc = getReaderDocument(reader);
-      doc?.getElementById(READER_BUTTON_ID)?.remove();
+      doc?.getElementById(READER_BUTTON_ID)?.parentNode?.remove();
       doc?.getElementById(READER_STYLE_ID)?.remove();
     }
   }
